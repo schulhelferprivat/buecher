@@ -1,4 +1,4 @@
-const VERSION = 5;
+const VERSION = 6;
 const CACHE_NAME = `buecher-v${VERSION}`;
 const OFFLINE_PAGE = "./index.html";
 

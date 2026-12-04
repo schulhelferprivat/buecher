@@ -8703,7 +8703,42 @@ function fitBookGridTitles() {
     if (paths.some((path) => /\.(?:html?|xhtml)(?:[?#]|$)/i.test(path))) {
       return "html";
     }
+    if (paths.some((path) => /\.(?:png|jpe?g|webp)(?:[?#]|$)/i.test(path))) {
+      return "raster";
+    }
     return "";
+  }
+
+  function getMaterialRasterMime(bytes) {
+    const pngSignature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    if (pngSignature.every((byte, index) => bytes[index] === byte)) {
+      return "image/png";
+    }
+    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+      return "image/jpeg";
+    }
+    const riffSignature = [0x52, 0x49, 0x46, 0x46];
+    const webpSignature = [0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38];
+    if (
+      riffSignature.every((byte, index) => bytes[index] === byte) &&
+      webpSignature.every((byte, index) => bytes[index + 8] === byte)
+    ) {
+      return "image/webp";
+    }
+    return "";
+  }
+
+  function readMaterialImageDataUrl(buffer, type) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(new Blob([buffer], { type }));
+    });
+  }
+
+  function buildMaterialImageDocument(source) {
+    return `<!doctype html><html><head><meta charset="utf-8">${getMaterialZoomScript()}<style>html,body{margin:0}img{display:block;max-width:none}</style></head><body><img alt="" src="${escapeHtml(source)}"></body></html>`;
   }
 
   function decodeMaterialBytes(buffer) {
@@ -8762,14 +8797,20 @@ function fitBookGridTitles() {
     if (!buffer) {
       return null;
     }
+    const rasterMime = getMaterialRasterMime(new Uint8Array(buffer));
+    if (rasterMime) {
+      return buildMaterialImageDocument(await readMaterialImageDataUrl(buffer, rasterMime));
+    }
+    if (kind === "raster") {
+      return null;
+    }
     const text = decodeMaterialBytes(buffer);
-    const script = getMaterialZoomScript();
     if (kind === "svg") {
       const source = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(text)}`;
-      return `<!doctype html><html><head><meta charset="utf-8">${script}<style>html,body{margin:0}img{display:block;max-width:none}</style></head><body><img alt="" src="${escapeHtml(source)}"></body></html>`;
+      return buildMaterialImageDocument(source);
     }
     const base = url.startsWith("blob:") ? "" : `<base href="${escapeHtml(new URL(url, window.location.href).href)}">`;
-    return injectIntoMaterialHead(text, base + script);
+    return injectIntoMaterialHead(text, base + getMaterialZoomScript());
   }
 
   function closeMaterialDialog() {

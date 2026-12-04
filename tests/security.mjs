@@ -10,19 +10,19 @@ import vm from "node:vm";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const original = await readFile(join(root, "index.html"), "utf8");
-const exposed = ["state", "els", "buildSafeTextLayer", "hasTextLayer", "updateTextOverlayForPage", "finalizeSelection", "getMaterialUrl", "needsMaterialSandbox", "createMaterialGroupItem", "openMaterial", "closeMaterialDialog", "returnToBookSelection", "selectBook", "resetFolderSelection"];
+const exposed = ["state", "els", "buildSafeTextLayer", "hasTextLayer", "updateTextOverlayForPage", "finalizeSelection", "getMaterialUrl", "needsMaterialSandbox", "createMaterialGroupItem", "openMaterial", "closeMaterialDialog", "returnToBookSelection", "selectBook", "resetFolderSelection", "resolveStructuredMaterialCandidates"];
 const html = original.replace("  function initApp() {", `  globalThis.audit = { ${exposed.join(", ")} };\n  function initApp() {`);
 const worker = await readFile(join(root, "service-worker.js"), "utf8");
 const handlers = {};
 const deleted = [];
 vm.runInNewContext(worker, {
   self: { addEventListener(type, handler) { handlers[type] = handler; }, clients: { claim() {} } },
-  caches: { keys: async () => ["buecher-v4", "buecher-v5", "other-app-offline"], delete: async (key) => { deleted.push(key); return true; } },
+  caches: { keys: async () => ["buecher-v5", "buecher-v6", "other-app-offline"], delete: async (key) => { deleted.push(key); return true; } },
 });
 let activation;
 handlers.activate({ waitUntil(promise) { activation = promise; } });
 await activation;
-assert.deepEqual(deleted, ["buecher-v4"]);
+assert.deepEqual(deleted, ["buecher-v5"]);
 console.log("PASS: activation preserves current and unrelated caches");
 
 const requests = [];
@@ -103,6 +103,8 @@ try {
   await new Promise((resolve) => setTimeout(resolve, 300));
   const results = await evaluate(`(${browserChecks.toString()})()`);
   results.forEach((result) => console.log(`PASS: ${result}`));
+  await evaluate(`(${checkRasterMaterialPreviews.toString()})()`);
+  console.log("PASS: structured solutions render PNG, JPEG and WebP with mismatched or absent MIME, zoom and URL cleanup");
   assert.equal(requests.some((request) => request.startsWith("/probe")), false, "Untrusted text HTML requested resources");
   console.log("PASS: malicious text layers made no resource requests");
 } finally {
@@ -279,4 +281,70 @@ async function browserChecks() {
   material.remove();
   results.push("URL validation, MIME detection, PDF/external links, book switching and reset");
   return results;
+}
+
+async function checkRasterMaterialPreviews() {
+  const { state, els } = audit;
+  const check = (condition, message) => { if (!condition) throw new Error(message); };
+  const waitFor = async (condition, message) => {
+    const deadline = performance.now() + 3000;
+    while (!condition()) {
+      check(performance.now() < deadline, message);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  };
+  state.basePath = "sample";
+  state.bookFormat = "structured";
+  els.startScreen.hidden = true;
+  const canvas = document.createElement("canvas");
+  canvas.width = 32;
+  canvas.height = 24;
+  const drawing = canvas.getContext("2d");
+  drawing.fillRect(0, 0, canvas.width, canvas.height);
+  const cases = [
+    { suffix: "png", mime: "image/png", fileType: "image/png", extensionHint: "text/html" },
+    { suffix: "jpg", mime: "image/jpeg", fileType: "text/html", extensionHint: "text/html" },
+    { suffix: "webp", mime: "image/webp", fileType: "application/octet-stream", extensionHint: "image/svg+xml" },
+    { suffix: "png", mime: "image/png", fileType: "", extensionHint: "" },
+  ];
+  for (const [page, { suffix, mime, fileType, extensionHint }] of cases.entries()) {
+    const name = `Scale4.${suffix}`;
+    const path = `content/media/loe/content/pages/page_${page}/${name}`;
+    const bytes = await new Promise((resolve) => canvas.toBlob(resolve, mime));
+    check(bytes?.type === mime, `Could not create ${mime} test fixture`);
+    state.fileMap.set(`sample/${path}`, new File([bytes], name, { type: fileType }));
+    const [entry] = audit.resolveStructuredMaterialCandidates([{
+      rawRef: `content/media/loe/app.html?page=${page + 1}`,
+      title: "Lösungen",
+      extensionHint,
+      pageContext: page,
+    }]);
+    check(entry?.path === path && entry.extension === extensionHint, `Solution did not resolve to ${path}`);
+    const item = audit.createMaterialGroupItem({ title: "Lösungen", entries: [entry] });
+    document.body.appendChild(item);
+    const button = item.querySelector("button.material-format");
+    check(button, `Missing dialog action for ${path}`);
+    button.focus();
+    button.click();
+    check(els.materialDialog.open && state.materialFrame?.getAttribute("sandbox") === "allow-scripts", "Solution dialog did not open in sandbox");
+    await waitFor(() => state.materialObjectUrl, `Missing preview document for ${path}`);
+    const url = state.materialObjectUrl;
+    const html = await (await fetch(url)).text();
+    const preview = new DOMParser().parseFromString(html, "text/html");
+    const image = preview.querySelector("img");
+    check(image?.getAttribute("src")?.startsWith(`data:${mime};base64,`), `Preview did not embed ${mime}`);
+    const decoded = new Image();
+    decoded.src = image.src;
+    await decoded.decode();
+    check(decoded.naturalWidth === canvas.width && decoded.naturalHeight === canvas.height, `Preview image dimensions changed for ${path}`);
+    await waitFor(() => state.materialZoomBridge, `Zoom bridge did not start for ${path}`);
+    const zoomLabel = els.materialZoomLabel.textContent;
+    els.materialZoomIn.click();
+    await waitFor(() => els.materialZoomLabel.textContent !== zoomLabel, `Zoom did not change for ${path}`);
+    els.materialClose.click();
+    check(!els.materialDialog.open && !state.materialFrame && document.activeElement === button, "Solution dialog did not close and restore focus");
+    const revoked = await fetch(url).then(() => false, () => true);
+    check(revoked, "Solution preview URL was not revoked");
+    item.remove();
+  }
 }
