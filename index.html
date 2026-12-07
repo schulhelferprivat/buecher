@@ -1583,7 +1583,8 @@ body:not(.sidebar-open) .sidebar {
     external: "external",
   };
   const MATERIAL_ZOOM = { min: 0.1, max: 5, step: 1.1 };
-  const STRUCTURED_SOLUTION_PAGE = /^content\/media\/(loe|ah_loes)\/content\/pages\/page_(\d+)\/(scale[1-4]\.(?:png|jpe?g|webp))$/i;
+  const STRUCTURED_MEDIA_PAGE = /^content\/media\/(.+?)\/content\/pages\/page_(\d+)\/(scale[1-4]\.(?:png|jpe?g|webp))$/i;
+  const SOLUTION_NAME = /(?:^|[^\p{L}\p{N}])(?:loe|loes|l(?:ö|oe)sung(?:en)?)(?=$|[^\p{L}\p{N}])/iu;
   const state = {
     materialFrame: null,
     materialObjectUrl: "",
@@ -4185,9 +4186,9 @@ function fitBookGridTitles() {
     return String(path || "").toLowerCase().includes("/content/media/");
   }
 
-  function isStructuredSolutionPagePath(path) {
+  function isStructuredMediaPagePath(path) {
     return state.bookFormat === "structured" &&
-      STRUCTURED_SOLUTION_PAGE.test(stripPathPrefix(path, state.basePath) || path);
+      STRUCTURED_MEDIA_PAGE.test(stripPathPrefix(path, state.basePath) || path);
   }
 
   function hasMediaFilesInMap() {
@@ -4244,7 +4245,7 @@ function fitBookGridTitles() {
       }
       return state.fileMap.get(actual);
     }
-    if (isStructuredSolutionPagePath(key)) {
+    if (isStructuredMediaPagePath(key)) {
       return null;
     }
     return findFileBySuffix(lower, { allowMedia, isStructuredPage });
@@ -4266,7 +4267,7 @@ function fitBookGridTitles() {
         return entry.file;
       }
     }
-    if (isStructuredSolutionPagePath(key)) {
+    if (isStructuredMediaPagePath(key)) {
       return null;
     }
     const parts = lower.split("/");
@@ -8334,7 +8335,7 @@ function fitBookGridTitles() {
       }
       let path = rawUrl;
       if (state.bookFormat === "structured") {
-        path = resolveStructuredMaterialLink(path);
+        path = resolveStructuredMaterialLink(path, [entry.name, entry.label]);
       }
       const checkPath = normalizeLocalMaterialReference(path);
       if (checkPath && !hasLocalMaterialTarget(checkPath)) {
@@ -8354,7 +8355,7 @@ function fitBookGridTitles() {
     if (entry.path) {
       let path = entry.path;
       if (state.bookFormat === "structured") {
-        path = resolveStructuredMaterialLink(path);
+        path = resolveStructuredMaterialLink(path, [entry.name, entry.label]);
       }
       const checkPath = normalizeLocalMaterialReference(path);
       if (checkPath && !hasLocalMaterialTarget(checkPath)) {
@@ -8424,9 +8425,12 @@ function fitBookGridTitles() {
         return getFileFromMap(path, { allowMedia: true }) || getFileFromEntries(path, { allowMedia: true });
       }
     }
-    const reference = entry.file ? `media/${entry.file}` : entry.path || entry.url;
+    let reference = entry.file ? `media/${entry.file}` : entry.path || entry.url;
     if (!reference || /^(?:https?:)?\/\//i.test(reference)) {
       return null;
+    }
+    if (!entry.file && state.bookFormat === "structured") {
+      reference = resolveStructuredMaterialLink(reference, [entry.name, entry.label]);
     }
     const path = resolvePath(stripQueryAndHashFromPath(reference));
     return getFileFromMap(path, { allowMedia: true }) || getFileFromEntries(path, { allowMedia: true });
@@ -8900,12 +8904,20 @@ function fitBookGridTitles() {
       return null;
     }
     const reference = String(entry.url || entry.path || "").trim();
-    if (reference.startsWith("//") || !/^content\/media\/(?:loe|ah_loes)\//i.test(normalizeLocalMaterialReference(reference))) {
+    if (reference.startsWith("//") || !/^content\/media\//i.test(normalizeLocalMaterialReference(reference))) {
       return null;
     }
-    const path = resolveStructuredMaterialLink(reference);
-    const match = STRUCTURED_SOLUTION_PAGE.exec(normalizeLocalMaterialReference(path));
-    return match ? { packageName: match[1].toLowerCase(), number: Number(match[2]) } : null;
+    const labels = [entry.name, entry.label];
+    const path = resolveStructuredMaterialLink(reference, labels);
+    const match = STRUCTURED_MEDIA_PAGE.exec(normalizeLocalMaterialReference(path));
+    if (!match || !isSolutionMaterial(match[1], labels)) {
+      return null;
+    }
+    return { packageName: match[1], number: Number(match[2]) };
+  }
+
+  function isSolutionMaterial(packageName, labels) {
+    return [packageName, ...labels].some((value) => SOLUTION_NAME.test(decodePathSegment(value || "")));
   }
 
   function getStructuredSolutionPages(packageName) {
@@ -8920,7 +8932,7 @@ function fitBookGridTitles() {
         return;
       }
       const relativePath = path.slice(baseLength);
-      const match = STRUCTURED_SOLUTION_PAGE.exec(relativePath);
+      const match = STRUCTURED_MEDIA_PAGE.exec(relativePath);
       if (!match) {
         return;
       }
@@ -8942,10 +8954,12 @@ function fitBookGridTitles() {
 
   function updateMaterialPagination() {
     const pagination = state.materialPagination;
-    els.materialPagination.hidden = !pagination || pagination.pages.length < 2;
+    els.materialPagination.hidden = !pagination;
     els.materialPrev.disabled = !pagination || pagination.index === 0;
     els.materialNext.disabled = !pagination || pagination.index === pagination.pages.length - 1;
-    els.materialPageLabel.textContent = pagination ? `Seite ${pagination.pages[pagination.index].number + 1}` : "";
+    els.materialPageLabel.textContent = !pagination ? "" : pagination.pages.length === 1
+      ? "Nur eine Lösungsseite verfügbar"
+      : `Seite ${pagination.pages[pagination.index].number + 1}`;
   }
 
   function moveMaterialPage(direction) {
@@ -9053,7 +9067,7 @@ function fitBookGridTitles() {
     return file.endsWith(".pdf") || file.includes(".pdf?");
   }
 
-  function resolveStructuredMaterialLink(value) {
+  function resolveStructuredMaterialLink(value, labels = []) {
     const normalized = normalizeStructuredMaterialPath(value);
     if (!normalized) {
       return "";
@@ -9075,6 +9089,9 @@ function fitBookGridTitles() {
         return Number.isFinite(mappedPage)
           ? resolveStructuredMediaPageTarget(pkg, mappedPage)
           : "";
+      }
+      if (isSolutionMaterial(pkg, labels)) {
+        return getStructuredSolutionPages(pkg)[0]?.path || normalized;
       }
       return normalized;
     }
@@ -9569,7 +9586,7 @@ function fitBookGridTitles() {
       targetType = STRUCTURED_MATERIAL_TARGET_TYPE.external;
       resolvedRef = rawRef;
     } else {
-      const resolvedLocal = resolveStructuredCandidateLocalReference(rawRef);
+      const resolvedLocal = resolveStructuredCandidateLocalReference(rawRef, [candidate.title, candidate.subtitle]);
       if (!resolvedLocal) {
         return null;
       }
@@ -9604,7 +9621,7 @@ function fitBookGridTitles() {
     };
   }
 
-  function resolveStructuredCandidateLocalReference(rawRef) {
+  function resolveStructuredCandidateLocalReference(rawRef, labels) {
     const raw = String(rawRef || "").trim();
     if (!raw) {
       return "";
@@ -9629,7 +9646,7 @@ function fitBookGridTitles() {
     if (/^content\/pages\/page_\d+\/scale[1-4]\.(png|jpe?g|webp)$/i.test(normalized)) {
       return normalized;
     }
-    return resolveStructuredMaterialLink(normalized);
+    return resolveStructuredMaterialLink(normalized, labels);
   }
 
   function resolveStructuredBookPageTarget(pageNum) {

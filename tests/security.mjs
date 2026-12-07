@@ -10,19 +10,19 @@ import vm from "node:vm";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const original = await readFile(join(root, "index.html"), "utf8");
-const exposed = ["state", "els", "buildSafeTextLayer", "hasTextLayer", "updateTextOverlayForPage", "finalizeSelection", "getMaterialUrl", "needsMaterialSandbox", "createMaterialGroupItem", "openMaterial", "closeMaterialDialog", "returnToBookSelection", "selectBook", "resetFolderSelection", "resolveStructuredMaterialCandidates"];
+const exposed = ["state", "els", "buildSafeTextLayer", "hasTextLayer", "updateTextOverlayForPage", "finalizeSelection", "getMaterialUrl", "needsMaterialSandbox", "createMaterialGroupItem", "openMaterial", "closeMaterialDialog", "returnToBookSelection", "selectBook", "resetFolderSelection", "resolveStructuredMaterialCandidates", "loadBooksFromSelection"];
 const html = original.replace("  function initApp() {", `  globalThis.audit = { ${exposed.join(", ")} };\n  function initApp() {`);
 const worker = await readFile(join(root, "service-worker.js"), "utf8");
 const handlers = {};
 const deleted = [];
 vm.runInNewContext(worker, {
   self: { addEventListener(type, handler) { handlers[type] = handler; }, clients: { claim() {} } },
-  caches: { keys: async () => ["buecher-v6", "buecher-v7", "other-app-offline"], delete: async (key) => { deleted.push(key); return true; } },
+  caches: { keys: async () => ["buecher-v7", "buecher-v8", "other-app-offline"], delete: async (key) => { deleted.push(key); return true; } },
 });
 let activation;
 handlers.activate({ waitUntil(promise) { activation = promise; } });
 await activation;
-assert.deepEqual(deleted, ["buecher-v6"]);
+assert.deepEqual(deleted, ["buecher-v7"]);
 console.log("PASS: activation preserves current and unrelated caches");
 
 const requests = [];
@@ -106,6 +106,8 @@ try {
   await cdp("Emulation.setDeviceMetricsOverride", { width: 390, height: 650, deviceScaleFactor: 1, mobile: false });
   await evaluate(`(${checkRasterMaterialPreviews.toString()})()`);
   console.log("PASS: structured solution previews, navigation, narrow layout, zoom, focus and URL cleanup");
+  await evaluate(`(${checkImportedSolutionLinks.toString()})()`);
+  console.log("PASS: solution links in imported books support different package names and links without a page");
   assert.equal(requests.some((request) => request.startsWith("/probe")), false, "Untrusted text HTML requested resources");
   console.log("PASS: malicious text layers made no resource requests");
 } finally {
@@ -329,7 +331,11 @@ async function checkRasterMaterialPreviews() {
     button.focus();
     button.click();
     check(els.materialDialog.open && state.materialFrame?.getAttribute("sandbox") === "allow-scripts", "Solution dialog did not open in sandbox");
-    check(els.materialPagination.hidden === (page === 0), "Pagination visibility does not match available pages");
+    check(!els.materialPagination.hidden, "Pagination is hidden for a solution page");
+    if (page === 0) {
+      check(els.materialPrev.disabled && els.materialNext.disabled &&
+        els.materialPageLabel.textContent === "Nur eine Lösungsseite verfügbar", "Single-page solution does not explain disabled arrows");
+    }
     await waitFor(() => state.materialObjectUrl, `Missing preview document for ${path}`);
     const url = state.materialObjectUrl;
     const html = await (await fetch(url)).text();
@@ -419,4 +425,53 @@ async function checkRasterMaterialPreviews() {
   check(els.materialPagination.hidden && document.activeElement === button && state.currentPage === bookPage, "Closing solution paging did not restore the book");
   check(await fetch(finalUrl).then(() => false, () => true), "Final solution preview URL was not revoked");
   item.remove();
+}
+
+async function checkImportedSolutionLinks() {
+  const { state, els } = audit;
+  const waitFor = async (condition, message) => {
+    const deadline = performance.now() + 3000;
+    while (!condition()) {
+      if (performance.now() >= deadline) throw new Error(message);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  };
+  const canvas = document.createElement("canvas");
+  canvas.width = 32;
+  canvas.height = 24;
+  const image = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+  const importFile = (path, content, type) => {
+    const file = new File([content], path.split("/").pop(), { type });
+    Object.defineProperty(file, "webkitRelativePath", { value: `Books/Example/${path}` });
+    return file;
+  };
+  const materials = [
+    { title: "Lösungen zum Kapitel", src: "content/media/answer-book/app.html" },
+    { title: "Zusatzmaterial", src: "content/media/loesungen/app.html?page=2" },
+  ].map(({ title, src }) => ({ content: { External: { title, files: [{ src, type: "tgd-epaper" }] } } }));
+  await audit.loadBooksFromSelection([
+    importFile("data.json", JSON.stringify({ pages: [{ materials }] }), "application/json"),
+    importFile("content/pages/page_0/Scale4.png", image, "image/png"),
+    ...["answer-book", "loesungen"].flatMap((pkg) => [0, 1].map((page) =>
+      importFile(`content/media/${pkg}/content/pages/page_${page}/Scale4.png`, image, "image/png")
+    )),
+  ]);
+  els.bookGrid.querySelector("button.book-card").click();
+  await waitFor(() => state.book && state.bookFormat === "structured" &&
+    document.querySelector('[data-tab="toc"].active'), "Imported book did not open");
+  document.querySelector('[data-tab="material"]').click();
+  await waitFor(() => els.panelMaterial.querySelectorAll("button.material-format").length === 2, "Imported solution links were not shown");
+
+  const links = [...els.panelMaterial.querySelectorAll("button.material-format")];
+  for (const [index, link] of links.entries()) {
+    link.click();
+    await waitFor(() => els.materialDialog.open && !els.materialPagination.hidden &&
+      els.materialPageLabel.textContent === `Seite ${index + 1}` && state.materialZoomBridge,
+      "Imported solution did not show pagination on the opening page");
+    const direction = index === 0 ? els.materialNext : els.materialPrev;
+    direction.click();
+    await waitFor(() => els.materialPageLabel.textContent === `Seite ${2 - index}` &&
+      state.materialZoomBridge, "Pagination did not change the imported solution page");
+    els.materialClose.click();
+  }
 }
