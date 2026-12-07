@@ -103,8 +103,9 @@ try {
   await new Promise((resolve) => setTimeout(resolve, 300));
   const results = await evaluate(`(${browserChecks.toString()})()`);
   results.forEach((result) => console.log(`PASS: ${result}`));
+  await cdp("Emulation.setDeviceMetricsOverride", { width: 390, height: 650, deviceScaleFactor: 1, mobile: false });
   await evaluate(`(${checkRasterMaterialPreviews.toString()})()`);
-  console.log("PASS: structured solutions render PNG, JPEG and WebP with mismatched or absent MIME, zoom and URL cleanup");
+  console.log("PASS: structured solution previews, navigation, narrow layout, zoom, focus and URL cleanup");
   assert.equal(requests.some((request) => request.startsWith("/probe")), false, "Untrusted text HTML requested resources");
   console.log("PASS: malicious text layers made no resource requests");
 } finally {
@@ -212,6 +213,7 @@ async function browserChecks() {
   let response = receive();
   button.click();
   const report = await response;
+  check(els.materialPagination.hidden, "Pagination appeared on unrelated material");
   check(report.origin === "null", "Sandbox retained viewer origin");
   check(Object.values(report.blocked).every(Boolean), `Sandbox isolation failed: ${JSON.stringify(report)}`);
   check(state.materialFrame.getAttribute("sandbox") === "allow-scripts", "Unexpected sandbox permissions");
@@ -302,7 +304,7 @@ async function checkRasterMaterialPreviews() {
   const drawing = canvas.getContext("2d");
   drawing.fillRect(0, 0, canvas.width, canvas.height);
   const cases = [
-    { suffix: "png", mime: "image/png", fileType: "image/png", extensionHint: "text/html" },
+    { suffix: "png", mime: "image/png", fileType: "image/png", extensionHint: "image/png" },
     { suffix: "jpg", mime: "image/jpeg", fileType: "text/html", extensionHint: "text/html" },
     { suffix: "webp", mime: "image/webp", fileType: "application/octet-stream", extensionHint: "image/svg+xml" },
     { suffix: "png", mime: "image/png", fileType: "", extensionHint: "" },
@@ -327,6 +329,7 @@ async function checkRasterMaterialPreviews() {
     button.focus();
     button.click();
     check(els.materialDialog.open && state.materialFrame?.getAttribute("sandbox") === "allow-scripts", "Solution dialog did not open in sandbox");
+    check(els.materialPagination.hidden === (page === 0), "Pagination visibility does not match available pages");
     await waitFor(() => state.materialObjectUrl, `Missing preview document for ${path}`);
     const url = state.materialObjectUrl;
     const html = await (await fetch(url)).text();
@@ -347,4 +350,73 @@ async function checkRasterMaterialPreviews() {
     check(revoked, "Solution preview URL was not revoked");
     item.remove();
   }
+
+  const addPage = async (book, packageName, page, scale, width, fromSelection = false) => {
+    canvas.width = width;
+    drawing.fillRect(0, 0, canvas.width, canvas.height);
+    const bytes = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+    const name = `Scale${scale}.png`;
+    const path = `${book}/content/media/${packageName}/content/pages/page_${page}/${name}`;
+    const file = new File([bytes], name, { type: "image/png" });
+    if (fromSelection) {
+      state.fileEntries.push({ path, lower: path.toLowerCase(), file });
+    } else {
+      state.fileMap.set(path, file);
+      state.fileMapLower.set(path.toLowerCase(), path);
+    }
+  };
+  await addPage("sample", "ah_loes", 10, 4, 110, true);
+  await addPage("sample", "ah_loes", 2, 1, 102, true);
+  await addPage("sample", "ah_loes", 0, 4, 100);
+  await addPage("sample", "ah_loes", 10, 2, 210);
+  await addPage("sample", "loe", 2, 4, 202);
+  await addPage("sample", "loe", 1, 4, 201);
+  await addPage("other-book", "ah_loes", 1, 4, 301, true);
+  const candidate = (page) => ({
+    rawRef: `content/media/ah_loes/app.html?page=${page}`,
+    title: "Arbeitsheft Lösungen",
+  });
+  check(!audit.resolveStructuredMaterialCandidates([candidate(2)]).length, "Missing solution page resolved to another package or book");
+  const [entry] = audit.resolveStructuredMaterialCandidates([candidate(3)]);
+  check(entry?.path.endsWith("/page_2/Scale1.png"), "Linked solution selected a scale from another package");
+  const item = audit.createMaterialGroupItem({ title: "Arbeitsheft Lösungen", entries: [entry] });
+  document.body.appendChild(item);
+  const button = item.querySelector("button.material-format");
+  const bookPage = state.currentPage;
+  button.click();
+  const checkPage = async (number, width) => {
+    check(els.materialDialog.open && els.materialPageLabel.textContent === `Seite ${number}`, `Wrong solution page label for ${number}`);
+    await waitFor(() => state.materialObjectUrl && state.materialZoomBridge, `Missing preview for solution page ${number}`);
+    const html = await (await fetch(state.materialObjectUrl)).text();
+    const preview = new DOMParser().parseFromString(html, "text/html");
+    const image = new Image();
+    image.src = preview.querySelector("img").src;
+    await image.decode();
+    check(image.naturalWidth === width, `Wrong preview image for solution page ${number}`);
+    return state.materialObjectUrl;
+  };
+  const initialUrl = await checkPage(3, 102);
+  check(!els.materialPrev.disabled && !els.materialNext.disabled, "Middle page does not allow both directions");
+  const dialogBounds = els.materialDialog.getBoundingClientRect();
+  const paginationBounds = els.materialPagination.getBoundingClientRect();
+  check(paginationBounds.left >= dialogBounds.left && paginationBounds.right <= dialogBounds.right &&
+    paginationBounds.top >= els.materialStage.getBoundingClientRect().bottom &&
+    paginationBounds.bottom <= dialogBounds.bottom, "Pagination does not fit below the preview on a narrow screen");
+  els.materialZoomIn.click();
+  await waitFor(() => els.materialZoomLabel.textContent !== "100%", "Initial solution page did not zoom");
+  els.materialPrev.focus();
+  els.materialPrev.click();
+  await checkPage(1, 100);
+  check(els.materialPrev.disabled && !els.materialNext.disabled && document.activeElement === els.materialNext, "First page limits or focus are wrong");
+  check(els.materialZoomLabel.textContent === "100%", "Zoom did not reset after changing solution pages");
+  check(await fetch(initialUrl).then(() => false, () => true), "Previous solution preview URL was not revoked");
+  els.materialNext.click();
+  els.materialNext.click();
+  const finalUrl = await checkPage(11, 110);
+  check(!els.materialPrev.disabled && els.materialNext.disabled && document.activeElement === els.materialPrev, "Last page limits or focus are wrong");
+  check(els.materialStage.querySelectorAll("iframe").length === 1, "Rapid paging left an extra preview frame");
+  els.materialClose.click();
+  check(els.materialPagination.hidden && document.activeElement === button && state.currentPage === bookPage, "Closing solution paging did not restore the book");
+  check(await fetch(finalUrl).then(() => false, () => true), "Final solution preview URL was not revoked");
+  item.remove();
 }

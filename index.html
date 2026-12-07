@@ -1125,11 +1125,22 @@ body.copy-mode .page-container img {
   white-space: nowrap;
 }
 
-.material-zoom-controls {
+.material-zoom-controls,
+.material-pagination:not([hidden]) {
   display: flex;
   align-items: center;
   gap: 6px;
   flex: 0 0 auto;
+}
+
+.material-pagination {
+  justify-content: center;
+  margin-top: 8px;
+}
+
+.material-pagination button:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 .material-zoom-controls .zoom-label {
@@ -1530,6 +1541,11 @@ body:not(.sidebar-open) .sidebar {
       <button id="material-close" class="modal-close" type="button" aria-label="Material schließen">×</button>
     </div>
     <div id="material-stage" class="material-stage"></div>
+    <div id="material-pagination" class="material-pagination" role="group" aria-label="Lösungsseiten" hidden>
+      <button id="material-prev" class="material-tool" type="button" aria-label="Vorherige Lösungsseite">←</button>
+      <span id="material-page-label" aria-live="polite"></span>
+      <button id="material-next" class="material-tool" type="button" aria-label="Nächste Lösungsseite">→</button>
+    </div>
   </dialog>
 
 <script>
@@ -1567,12 +1583,14 @@ body:not(.sidebar-open) .sidebar {
     external: "external",
   };
   const MATERIAL_ZOOM = { min: 0.1, max: 5, step: 1.1 };
+  const STRUCTURED_SOLUTION_PAGE = /^content\/media\/(loe|ah_loes)\/content\/pages\/page_(\d+)\/(scale[1-4]\.(?:png|jpe?g|webp))$/i;
   const state = {
     materialFrame: null,
     materialObjectUrl: "",
     materialZoomBridge: false,
     materialOuterZoom: 1,
     materialTrigger: null,
+    materialPagination: null,
     book: null,
     search: null,
     searchBuildPromise: null,
@@ -1813,6 +1831,10 @@ body:not(.sidebar-open) .sidebar {
     els.materialTitle = document.getElementById("material-dialog-title");
     els.materialClose = document.getElementById("material-close");
     els.materialStage = document.getElementById("material-stage");
+    els.materialPagination = document.getElementById("material-pagination");
+    els.materialPrev = document.getElementById("material-prev");
+    els.materialNext = document.getElementById("material-next");
+    els.materialPageLabel = document.getElementById("material-page-label");
     els.materialZoomLabel = document.getElementById("material-zoom-label");
     els.materialZoomIn = document.getElementById("material-zoom-in");
     els.materialZoomOut = document.getElementById("material-zoom-out");
@@ -1833,9 +1855,11 @@ body:not(.sidebar-open) .sidebar {
     });
     els.materialDialog.addEventListener("close", () => {
       if (!els.materialDialog.open) {
-        releaseMaterialFrame();
+        closeMaterialDialog();
       }
     });
+    els.materialPrev.addEventListener("click", () => moveMaterialPage(-1));
+    els.materialNext.addEventListener("click", () => moveMaterialPage(1));
     els.materialZoomIn.addEventListener("click", () => sendMaterialZoom("in"));
     els.materialZoomOut.addEventListener("click", () => sendMaterialZoom("out"));
     els.materialFitWidth.addEventListener("click", () => sendMaterialZoom("fit-width"));
@@ -4161,6 +4185,11 @@ function fitBookGridTitles() {
     return String(path || "").toLowerCase().includes("/content/media/");
   }
 
+  function isStructuredSolutionPagePath(path) {
+    return state.bookFormat === "structured" &&
+      STRUCTURED_SOLUTION_PAGE.test(stripPathPrefix(path, state.basePath) || path);
+  }
+
   function hasMediaFilesInMap() {
     for (const lowerKey of state.fileMapLower.keys()) {
       if (lowerKey.includes("/content/media/")) {
@@ -4215,6 +4244,9 @@ function fitBookGridTitles() {
       }
       return state.fileMap.get(actual);
     }
+    if (isStructuredSolutionPagePath(key)) {
+      return null;
+    }
     return findFileBySuffix(lower, { allowMedia, isStructuredPage });
   }
 
@@ -4233,6 +4265,9 @@ function fitBookGridTitles() {
         }
         return entry.file;
       }
+    }
+    if (isStructuredSolutionPagePath(key)) {
+      return null;
     }
     const parts = lower.split("/");
     const suffix = parts.slice(-3).join("/");
@@ -8398,6 +8433,9 @@ function fitBookGridTitles() {
   }
 
   function needsMaterialSandbox(entry, url) {
+    if (getMaterialSolutionPage(entry)) {
+      return true;
+    }
     const file = getMaterialFile(entry, url);
     const types = [file && file.type, entry.extension, entry.mimeType].map((value) => String(value || "").toLowerCase().split(";")[0].trim());
     if (types.some((type) => ["text/html", "application/xhtml+xml", "image/svg+xml", "text/xml", "application/xml", "html", "htm", "xhtml", "svg", "xml"].includes(type))) {
@@ -8815,6 +8853,8 @@ function fitBookGridTitles() {
 
   function closeMaterialDialog() {
     releaseMaterialFrame();
+    state.materialPagination = null;
+    updateMaterialPagination();
     if (els.materialDialog && els.materialDialog.open) {
       els.materialDialog.close();
     }
@@ -8825,7 +8865,7 @@ function fitBookGridTitles() {
     }
   }
 
-  function openMaterial(entry) {
+  function openMaterial(entry, trigger) {
     const url = getMaterialUrl(entry);
     if (!url) {
       return;
@@ -8834,24 +8874,117 @@ function fitBookGridTitles() {
       window.open(url, "_blank", "noopener");
       return;
     }
-    const isBlob = url.startsWith("blob:");
     const file = getMaterialFile(entry, url);
-    if (isBlob && !file) {
+    if (url.startsWith("blob:") && !file) {
       return;
     }
     closeMaterialDialog();
-    state.materialTrigger = document.activeElement;
-    const title = String(entry.name || entry.label || "Material");
-    els.materialTitle.textContent = title;
+    state.materialTrigger = trigger || document.activeElement;
+    els.materialTitle.textContent = String(entry.name || entry.label || "Material");
+    const solutionPage = getMaterialSolutionPage(entry);
+    if (solutionPage) {
+      const pages = getStructuredSolutionPages(solutionPage.packageName);
+      const index = pages.findIndex(({ number }) => number === solutionPage.number);
+      if (index >= 0) {
+        state.materialPagination = { pages, index };
+        updateMaterialPagination();
+      }
+    }
+    renderMaterialFrame(entry, url, file);
+    els.materialDialog.showModal();
+    els.materialClose.focus();
+  }
+
+  function getMaterialSolutionPage(entry) {
+    if (state.bookFormat !== "structured" || !entry) {
+      return null;
+    }
+    const reference = String(entry.url || entry.path || "").trim();
+    if (reference.startsWith("//") || !/^content\/media\/(?:loe|ah_loes)\//i.test(normalizeLocalMaterialReference(reference))) {
+      return null;
+    }
+    const path = resolveStructuredMaterialLink(reference);
+    const match = STRUCTURED_SOLUTION_PAGE.exec(normalizeLocalMaterialReference(path));
+    return match ? { packageName: match[1].toLowerCase(), number: Number(match[2]) } : null;
+  }
+
+  function getStructuredSolutionPages(packageName) {
+    const relativePrefix = `content/media/${packageName}/content/pages/`;
+    const prefix = resolvePath(relativePrefix);
+    const baseLength = prefix.length - relativePrefix.length;
+    const lowerPrefix = prefix.toLowerCase();
+    const scales = getStructuredScaleCandidates().map((scale) => scale.toLowerCase());
+    const pages = new Map();
+    const addPage = (path) => {
+      if (!path.toLowerCase().startsWith(lowerPrefix)) {
+        return;
+      }
+      const relativePath = path.slice(baseLength);
+      const match = STRUCTURED_SOLUTION_PAGE.exec(relativePath);
+      if (!match) {
+        return;
+      }
+      const number = Number(match[2]);
+      const rank = scales.indexOf(match[3].toLowerCase());
+      const existing = pages.get(number);
+      if (!existing || rank < existing.rank) {
+        pages.set(number, { number, path: relativePath, rank });
+      }
+    };
+    for (const path of state.fileMap.keys()) {
+      addPage(path);
+    }
+    for (const { path } of state.fileEntries) {
+      addPage(path);
+    }
+    return [...pages.values()].sort((first, second) => first.number - second.number);
+  }
+
+  function updateMaterialPagination() {
+    const pagination = state.materialPagination;
+    els.materialPagination.hidden = !pagination || pagination.pages.length < 2;
+    els.materialPrev.disabled = !pagination || pagination.index === 0;
+    els.materialNext.disabled = !pagination || pagination.index === pagination.pages.length - 1;
+    els.materialPageLabel.textContent = pagination ? `Seite ${pagination.pages[pagination.index].number + 1}` : "";
+  }
+
+  function moveMaterialPage(direction) {
+    const pagination = state.materialPagination;
+    const index = pagination ? pagination.index + direction : -1;
+    const page = pagination?.pages[index];
+    if (!page) {
+      return;
+    }
+    const entry = { path: page.path };
+    const url = getMaterialUrl(entry);
+    if (!url) {
+      return;
+    }
+    const file = getMaterialFile(entry, url);
+    if (url.startsWith("blob:") && !file) {
+      return;
+    }
+    releaseMaterialFrame();
+    renderMaterialFrame(entry, url, file);
+    pagination.index = index;
+    const focused = document.activeElement;
+    updateMaterialPagination();
+    if (focused === els.materialPrev && els.materialPrev.disabled) {
+      els.materialNext.focus();
+    } else if (focused === els.materialNext && els.materialNext.disabled) {
+      els.materialPrev.focus();
+    }
+  }
+
+  function renderMaterialFrame(entry, url, file) {
+    const isBlob = url.startsWith("blob:");
     const frame = document.createElement("iframe");
     frame.className = "material-frame";
-    frame.title = title;
+    frame.title = els.materialTitle.textContent;
     frame.setAttribute("sandbox", "allow-scripts");
     frame.referrerPolicy = "no-referrer";
     state.materialFrame = frame;
     els.materialStage.appendChild(frame);
-    els.materialDialog.showModal();
-    els.materialClose.focus();
     const hash = new URL(url, window.location.href).hash || "";
     buildMaterialDocument(entry, url, file)
       .catch(() => null)
@@ -9151,12 +9284,12 @@ function fitBookGridTitles() {
         hasAction = true;
         item.classList.add("clickable");
         item.addEventListener("click", () => {
-          openMaterial(entry);
+          openMaterial(entry, item);
         });
         item.addEventListener("keydown", (event) => {
           if (event.target === item && (event.key === "Enter" || event.key === " ")) {
             event.preventDefault();
-            openMaterial(entry);
+            openMaterial(entry, item);
           }
         });
         item.tabIndex = 0;
@@ -9217,7 +9350,7 @@ function fitBookGridTitles() {
         event.stopPropagation();
         if (isolated || (!event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey)) {
           event.preventDefault();
-          openMaterial(entry);
+          openMaterial(entry, link);
         }
       });
       formats.appendChild(link);
