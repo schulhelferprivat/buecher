@@ -17,12 +17,12 @@ const handlers = {};
 const deleted = [];
 vm.runInNewContext(worker, {
   self: { addEventListener(type, handler) { handlers[type] = handler; }, clients: { claim() {} } },
-  caches: { keys: async () => ["buecher-v5", "buecher-v6", "other-app-offline"], delete: async (key) => { deleted.push(key); return true; } },
+  caches: { keys: async () => ["buecher-v6", "buecher-v7", "other-app-offline"], delete: async (key) => { deleted.push(key); return true; } },
 });
 let activation;
 handlers.activate({ waitUntil(promise) { activation = promise; } });
 await activation;
-assert.deepEqual(deleted, ["buecher-v5"]);
+assert.deepEqual(deleted, ["buecher-v6"]);
 console.log("PASS: activation preserves current and unrelated caches");
 
 const requests = [];
